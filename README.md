@@ -30,7 +30,7 @@ matches, because nothing that uses this library needs them yet.
 | Correct | Every answer is compared with a simple reference: all short strings, every length, position and alignment, random text, and fuzzing |
 | No allocation, except in `Finder::into_owned` and in cloning its result | A counting allocator (`tests/zero_alloc.rs`), which also checks that nothing leaks |
 | No panic | Lints forbid code that can panic, and `no-panic.sh` checks that the optimised machine code contains no call that does |
-| No read outside the haystack | Miri on x86-64 (SSE2 and AVX2), AArch64, 32-bit x86 and big-endian s390x; AddressSanitizer while fuzzing; and a test with unreadable memory on both sides of the haystack |
+| No read outside the haystack | Miri on x86-64 (SSE2, AVX2 and AVX-512), AArch64, 32-bit x86 and big-endian s390x; AddressSanitizer while fuzzing; and a test with unreadable memory on both sides of the haystack |
 | Linear time, so hostile input cannot make it slow | `hostile_input_stays_linear` in `tests/correct.rs` |
 
 All `unsafe` code is in `src/simd.rs`; the compiler rejects it elsewhere.
@@ -38,8 +38,8 @@ All `unsafe` code is in `src/simd.rs`; the compiler rejects it elsewhere.
 ## How it works
 
 A search looks for two of the needle's bytes at once, at their distance from
-each other, in 32 positions at a time with AVX2, 16 with SSE2 or NEON, and 8
-or 4 with plain integers in short haystacks and on other processors. Only
+each other, in 64 positions at a time with AVX-512, 32 with AVX2, 16 with SSE2
+or NEON, and 8 or 4 with plain integers in short haystacks and on other processors. Only
 where both occur does it compare the whole needle. `Finder` picks the two
 bytes that are rarest in ordinary text; `find_array` takes the first and last.
 
@@ -48,27 +48,32 @@ time. When those comparisons exceed a budget that grows with the distance
 covered, the search changes to the Two-Way algorithm, which is linear and
 needs no memory.
 
-AVX2 is detected while running, so no compiler flags are needed.
+AVX2 and AVX-512 are detected while running, so no compiler flags are needed.
+AVX-512 is used from 512 positions on, and only on processors that do not slow
+their clock for it (Ice Lake, Zen 4 and later).
 
 ## Speed
 
-Nanoseconds, lower is better, on a shared Intel Xeon at 2.1 GHz with AVX2.
-"Plain" is the loop kinetio-http uses today (`position` or `windows`).
+Nanoseconds, lower is better, on a shared Intel Xeon at 2.1 GHz with AVX-512.
+"Plain" is the obvious loop (`position` or `windows`).
 
 | Case | bytehunt | memchr 2.8.4 | plain |
 |---|---|---|---|
-| End of head, 87-byte request | 8.2 | 10.7 | 47.5 |
-| End of head, 633-byte S3 upload request | 18.2 | 31.3 | 366 |
-| All 10 line ends of that request | 46.5 | 65.0 | 429 |
-| All 8 header colons of that request | 21.2 | 28.5 | 61.2 |
-| `timeout` in 1000 log lines, one by one | 9,933 | 9,681 | 214,414 |
-| `status=404` in 1000 log lines, one by one | 10,416 | 9,844 | 180,119 |
-| `timeout` in the same lines as one buffer | 4,100 | 4,364 | 207,799 |
-| One byte absent from 16 B | 3.2 | 5.8 | 7.8 |
-| One byte absent from 64 KiB | 639 | 610 | 20,304 |
+| End of head, 87-byte request | 11.5 | 15.6 | 55.2 |
+| End of head, 633-byte S3 upload request | 22.3 | 37.7 | 277 |
+| All 10 line ends of that request | 52.3 | 82.2 | 347 |
+| All 8 header colons of that request | 25.7 | 38.3 | 59.4 |
+| `timeout` in 1000 log lines, one by one | 10,112 | 11,423 | 218,445 |
+| `status=404` in 1000 log lines, one by one | 9,899 | 9,977 | 210,463 |
+| `timeout` in the same lines as one buffer | 2,840 | 4,863 | 270,610 |
+| Every `DELETE` in that buffer | 6,174 | 8,222 | 261,964 |
+| Every `200` in that buffer | 10,245 | 9,714 | 242,406 |
+| One byte absent from 16 B | 4.6 | 6.8 | 9.1 |
+| One byte absent from 64 KiB | 710 | 843 | 24,636 |
 
-So it is faster than memchr at finding delimiters in requests, and within
-about 6% either way in log searches and long scans. A plain loop is still
+So it is faster than memchr in nearly all of these. The exception is a search
+that is stopped by a match or a false alarm every few dozen bytes, such as
+every `200` above, where it can be 5% to 10% slower. A plain loop is still
 faster for a haystack of one or two bytes. The machine is shared, so expect
 these to vary by 10% or more from run to run. To measure on yours:
 
@@ -92,5 +97,5 @@ To release, set the version in `Cargo.toml`, merge, and push a tag with the
 same version, such as `v0.1.0`. GitHub Actions tests that commit and publishes
 it to crates.io, using the `CRATES_IO_TOKEN` repository secret.
 
-Requires Rust 1.85. Licensed under either of [Apache 2.0](LICENSE-APACHE) or
+Requires Rust 1.89, the first release with stable AVX-512 support. Licensed under either of [Apache 2.0](LICENSE-APACHE) or
 [MIT](LICENSE-MIT), at your option.

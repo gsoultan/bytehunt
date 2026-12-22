@@ -21,8 +21,8 @@
 //!   needle, and in cloning a finder made by it.
 //! * **No panic**, whatever the input.
 //! * **Linear time** at worst, so hostile input cannot make a search slow.
-//! * The same answers on every processor. x86-64 uses AVX2 if the processor
-//!   has it and SSE2 if not, AArch64 uses NEON, and others use 64-bit
+//! * The same answers on every processor. x86-64 uses AVX-512
+//!   or AVX2 if the processor has it and SSE2 if not, AArch64 uses NEON, and others use 64-bit
 //!   integers.
 
 mod finder;
@@ -30,7 +30,7 @@ mod simd;
 mod two_way;
 
 pub use finder::Finder;
-use simd::Probe;
+use simd::{Level, Probe};
 
 /// The position of the first `byte` in `hay`.
 ///
@@ -40,7 +40,7 @@ use simd::Probe;
 /// ```
 #[inline]
 pub fn find_byte(hay: &[u8], byte: u8) -> Option<usize> {
-    simd::search::<true>(hay, 1, Probe { offsets: [0, 0], bytes: [byte, byte] }, |_| true)
+    simd::search::<true>(Level::detect_for, hay, 1, Probe { offsets: [0, 0], bytes: [byte, byte] }, |_| true)
 }
 
 /// The position of the first `needle` in `hay`, for a short needle whose
@@ -59,12 +59,16 @@ pub fn find_array<const N: usize>(hay: &[u8], needle: &[u8; N]) -> Option<usize>
         [] => Some(0),
         [byte] => find_byte(hay, *byte),
         // The two bytes looked for are the whole needle.
-        &[a, b] => simd::search::<false>(hay, 2, Probe { offsets: [0, 1], bytes: [a, b] }, |_| true),
+        &[a, b] => {
+            simd::search::<false>(Level::detect_for, hay, 2, Probe { offsets: [0, 1], bytes: [a, b] }, |_| {
+                true
+            })
+        }
         // Longer than a delimiter: comparing at each false alarm could add up.
         _ if N > 32 => find(hay, needle),
         &[first, .., last] => {
             let probe = Probe { offsets: [0, (N - 1) as u8], bytes: [first, last] };
-            simd::search::<false>(hay, N, probe, |at| simd::matches_at(hay, at, needle))
+            simd::search::<false>(Level::detect_for, hay, N, probe, |at| simd::matches_at(hay, at, needle))
         }
     }
 }

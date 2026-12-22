@@ -1,9 +1,9 @@
 //! The vector code, and all of the crate's `unsafe`.
 //!
 //! One loop, [`scan`], is written once over the [`Simd`] trait and compiled
-//! for each kind of vector: AVX2, SSE2 and NEON, and plain integers used as
-//! vectors of 8 and 4 bytes. The integers serve other processors and, on all
-//! of them, haystacks too short for a vector.
+//! for each kind of vector: AVX-512, AVX2, SSE2 and NEON, and plain integers
+//! used as vectors of 8 and 4 bytes. The integers serve other processors and,
+//! on all of them, haystacks too short for a vector.
 //!
 //! [`search`] is the only way in. It is safe to call: it works out how many
 //! starting positions the haystack has room for, and every load is of bytes
@@ -18,6 +18,50 @@ pub(crate) struct Probe {
     pub(crate) bytes: [u8; 2],
 }
 
+/// The vectors to use. Holding one of the values proves that the processor
+/// has them, since only [`Level::detect_for`] makes them, after checking.
+/// `Avx512` stands for F, BW and AVX2.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Level(Kind);
+
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    /// What every processor of the target has.
+    Baseline,
+}
+
+impl Level {
+    /// The best vectors that this processor has.
+    #[inline(always)]
+    pub(crate) fn detect() -> Self {
+        Self::detect_for(usize::MAX)
+    }
+
+    /// The same, without looking for vectors that are of no use for so few
+    /// starting positions.
+    #[inline(always)]
+    pub(crate) fn detect_for(starts: usize) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // Processors with AVX-512 but not VBMI are those that lower their
+            // clock when it is used.
+            if starts >= x86::FAR
+                && is_x86_feature_detected!("avx512bw")
+                && is_x86_feature_detected!("avx512vbmi")
+            {
+                return Self(Kind::Avx512);
+            }
+            return Self(Kind::Avx2);
+        }
+        let _ = starts;
+        Self(Kind::Baseline)
+    }
+}
+
 /// `LANES` bytes handled at once.
 trait Simd: Copy {
     const LANES: usize;
@@ -26,16 +70,33 @@ trait Simd: Copy {
     /// # Safety
     /// `LANES` bytes at `p` must be readable. `p` need not be aligned.
     unsafe fn load(p: *const u8) -> Self;
-    /// Lanes that are equal become all ones, or keep a mark that
-    /// [`Simd::mask`] sees; the others become zero.
+    /// Marks the lanes that are equal. How a mark looks is up to the type;
+    /// only the functions below read it.
     fn eq(self, other: Self) -> Self;
+    /// The lanes marked in both.
     fn and(self, other: Self) -> Self;
+    /// The lanes marked in either.
     fn or(self, other: Self) -> Self;
-    /// One bit per lane marked by [`Simd::eq`], the first lane lowest. The
-    /// bits are `64 / LANES` or fewer apart; see [`Simd::lane`].
+    /// How many bits of a mask belong to a lane.
+    const LANE_BITS: usize = 1;
+    /// One bit per lane marked by [`Simd::eq`], the first lane lowest.
     fn mask(self) -> u64;
     /// The lane of the lowest bit of a mask that is not zero.
     fn lane(mask: u64) -> usize;
+    /// How many vectors [`Simd::joined`] takes at once: 1, 2 or 4.
+    const JOINED: usize = 1;
+    /// The mask of `JOINED` vectors of `v`, from the `i`th on, as if they were
+    /// one long vector. A branch to tell them apart would often be
+    /// mispredicted.
+    #[inline(always)]
+    fn joined(v: &[Self; 4], i: usize) -> u64 {
+        v.get(i).map_or(0, |v| v.mask())
+    }
+    /// [`Simd::lane`] for [`Simd::joined`].
+    #[inline(always)]
+    fn joined_lane(mask: u64) -> usize {
+        if Self::JOINED == 1 { Self::lane(mask) } else { mask.trailing_zeros() as usize }
+    }
 }
 
 /// Integers as vectors.
@@ -43,6 +104,7 @@ macro_rules! word {
     ($t:ty) => {
         impl Simd for $t {
             const LANES: usize = size_of::<$t>();
+            const LANE_BITS: usize = 8;
             #[inline(always)]
             fn splat(b: u8) -> Self {
                 <$t>::from_ne_bytes([b; size_of::<$t>()])
@@ -125,6 +187,12 @@ mod x86 {
         fn lane(mask: u64) -> usize {
             mask.trailing_zeros() as usize
         }
+        const JOINED: usize = 4;
+        #[inline(always)]
+        fn joined(v: &[Self; 4], i: usize) -> u64 {
+            debug_assert!(i == 0);
+            v[0].mask() | v[1].mask() << 16 | v[2].mask() << 32 | v[3].mask() << 48
+        }
     }
 
     /// An AVX2 vector. Private to this module, and made only inside
@@ -168,6 +236,88 @@ mod x86 {
         fn lane(mask: u64) -> usize {
             mask.trailing_zeros() as usize
         }
+        const JOINED: usize = 2;
+        #[inline(always)]
+        fn joined(v: &[Self; 4], i: usize) -> u64 {
+            if i == 0 { v[0].mask() | v[1].mask() << 32 } else { v[2].mask() | v[3].mask() << 32 }
+        }
+    }
+
+    /// An AVX-512 vector. Private to this module, and made only inside
+    /// [`scan_avx512`], so holding one proves that the processor has it.
+    ///
+    /// Marked lanes are zero and the others are not, the reverse of the other
+    /// vectors: comparing into mask registers is limited to one a cycle,
+    /// while these operations are not, and only [`Simd::mask`] needs one.
+    #[derive(Clone, Copy)]
+    struct Avx512(__m512i);
+
+    impl Simd for Avx512 {
+        const LANES: usize = 64;
+        #[inline(always)]
+        fn splat(b: u8) -> Self {
+            // SAFETY: only called from `scan_avx512`, which requires AVX-512.
+            Self(unsafe { _mm512_set1_epi8(b as i8) })
+        }
+        #[inline(always)]
+        unsafe fn load(p: *const u8) -> Self {
+            // SAFETY: the caller's contract, and AVX-512 as for `splat`.
+            Self(unsafe { _mm512_loadu_si512(p.cast()) })
+        }
+        #[inline(always)]
+        fn eq(self, other: Self) -> Self {
+            // SAFETY: an `Avx512` exists, so the processor has AVX-512.
+            Self(unsafe { _mm512_xor_si512(self.0, other.0) })
+        }
+        #[inline(always)]
+        fn and(self, other: Self) -> Self {
+            // SAFETY: an `Avx512` exists, so the processor has AVX-512.
+            Self(unsafe { _mm512_or_si512(self.0, other.0) })
+        }
+        #[inline(always)]
+        fn or(self, other: Self) -> Self {
+            // SAFETY: an `Avx512` exists, so the processor has AVX-512.
+            Self(unsafe { _mm512_min_epu8(self.0, other.0) })
+        }
+        #[inline(always)]
+        fn mask(self) -> u64 {
+            // SAFETY: an `Avx512` exists, so the processor has AVX-512.
+            unsafe { _mm512_testn_epi8_mask(self.0, self.0) }
+        }
+        #[inline(always)]
+        fn lane(mask: u64) -> usize {
+            mask.trailing_zeros() as usize
+        }
+    }
+
+    /// The fewest starting positions for which AVX-512 is worth its start.
+    pub(super) const FAR: usize = 512;
+
+    /// How many starting positions [`scan_avx512`] tests with AVX2.
+    const NEAR: usize = 256;
+
+    /// [`super::scan`] with AVX-512, after a start with AVX2, which finds a
+    /// match that is near sooner: its masks take fewer cycles to make.
+    ///
+    /// # Safety
+    /// As for `scan`, `starts` must be at least [`FAR`], and the processor
+    /// must have AVX2 and AVX-512 F and BW.
+    #[target_feature(enable = "avx2,avx512f,avx512bw")]
+    pub(super) unsafe fn scan_avx512<const SINGLE: bool>(
+        hay: *const u8,
+        starts: usize,
+        probe: Probe,
+        accept: &mut impl FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        // SAFETY: the caller's contract, which leaves room for `NEAR` starts
+        // and for `starts - NEAR` from there.
+        unsafe {
+            if let Some(pos) = super::scan::<Avx2, SINGLE>(hay, NEAR, probe, accept) {
+                return Some(pos);
+            }
+            let far = &mut |pos| accept(pos + NEAR);
+            super::scan::<Avx512, SINGLE>(hay.add(NEAR), starts - NEAR, probe, far).map(|pos| pos + NEAR)
+        }
     }
 
     /// [`super::scan`] with AVX2.
@@ -194,6 +344,7 @@ mod arm {
     /// NEON, which every AArch64 target of Rust's standard library has.
     impl Simd for uint8x16_t {
         const LANES: usize = 16;
+        const LANE_BITS: usize = 4;
         #[inline(always)]
         fn splat(b: u8) -> Self {
             // SAFETY: NEON is part of AArch64.
@@ -233,6 +384,22 @@ mod arm {
         fn lane(mask: u64) -> usize {
             (mask.trailing_zeros() / 4) as usize
         }
+        const JOINED: usize = 4;
+        #[inline(always)]
+        fn joined(v: &[Self; 4], i: usize) -> u64 {
+            debug_assert!(i == 0);
+            // Keep a different bit of each lane of eight, then add neighbours
+            // until each eight lanes are one byte.
+            const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+            // SAFETY: NEON is part of AArch64, and `BITS` has 16 bytes.
+            unsafe {
+                let bits = vld1q_u8(BITS.as_ptr());
+                let a = vpaddq_u8(vandq_u8(v[0], bits), vandq_u8(v[1], bits));
+                let b = vpaddq_u8(vandq_u8(v[2], bits), vandq_u8(v[3], bits));
+                let ab = vpaddq_u8(a, b);
+                vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(ab, ab)))
+            }
+        }
     }
 }
 
@@ -255,6 +422,26 @@ fn first_accepted<S: Simd>(
     None
 }
 
+/// The bits of a mask of `S` that belong to lanes from `lane` on.
+#[inline(always)]
+fn from_lane<S: Simd>(lane: usize) -> u64 {
+    if lane < S::LANES { u64::MAX << (lane * S::LANE_BITS) } else { 0 }
+}
+
+/// Marks the lanes where `first` holds the first of `bytes` and, unless
+/// `SINGLE`, `second` holds the second.
+///
+/// # Safety
+/// `LANES` bytes must be readable at both.
+#[inline(always)]
+unsafe fn marks<S: Simd, const SINGLE: bool>(first: *const u8, second: *const u8, bytes: [S; 2]) -> S {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let m = S::load(first).eq(bytes[0]);
+        if SINGLE { m } else { m.and(S::load(second).eq(bytes[1])) }
+    }
+}
+
 /// The first of the `starts` positions where the probe matches and `accept`
 /// returns true. `accept` sees each matching position once, in order.
 ///
@@ -269,46 +456,155 @@ unsafe fn scan<S: Simd, const SINGLE: bool>(
     accept: &mut impl FnMut(usize) -> bool,
 ) -> Option<usize> {
     debug_assert!(starts >= S::LANES);
-    let [b0, b1] = probe.bytes.map(S::splat);
+    let n = S::LANES;
+    let bytes = probe.bytes.map(S::splat);
     let [o0, o1] = probe.offsets.map(usize::from);
-    // Marks the positions `at..at + LANES` where the probe matches.
-    let test = |at: usize| -> S {
-        debug_assert!(at + S::LANES <= starts);
-        // SAFETY: `at + LANES <= starts`, so both loads lie within the
-        // `starts` bytes that the caller promises at each offset.
-        unsafe {
-            let first = S::load(hay.add(at + o0)).eq(b0);
-            if SINGLE { first } else { first.and(S::load(hay.add(at + o1)).eq(b1)) }
-        }
-    };
-    let mut at = 0;
-    while starts - at >= 4 * S::LANES {
-        let v = [test(at), test(at + S::LANES), test(at + 2 * S::LANES), test(at + 3 * S::LANES)];
-        if v[0].or(v[1]).or(v[2].or(v[3])).mask() != 0 {
-            for (i, v) in v.into_iter().enumerate() {
-                if let Some(pos) = first_accepted::<S>(at + i * S::LANES, v.mask(), accept) {
-                    return Some(pos);
+    // Tests the four vectors from `$at` on, with a single branch if nothing
+    // matches, and skips positions before `$seen`. A macro, since a closure
+    // might not be inlined, and then could not use the instructions that `S`
+    // stands for.
+    macro_rules! block {
+        ($at:expr, $seen:expr) => {{
+            let at: usize = $at;
+            debug_assert!(at + 4 * n <= starts);
+            // SAFETY: `at + 4 * LANES <= starts`, so all loads lie within the
+            // `starts` bytes that the caller promises at each offset.
+            let v = unsafe {
+                let (first, second) = (hay.add(o0 + at), hay.add(o1 + at));
+                [
+                    marks::<S, SINGLE>(first, second, bytes),
+                    marks::<S, SINGLE>(first.add(n), second.add(n), bytes),
+                    marks::<S, SINGLE>(first.add(2 * n), second.add(2 * n), bytes),
+                    marks::<S, SINGLE>(first.add(3 * n), second.add(3 * n), bytes),
+                ]
+            };
+            if v[0].or(v[1]).or(v[2].or(v[3])).mask() != 0 {
+                let mut i = 0;
+                while i < 4 {
+                    let mut mask = S::joined(&v, i);
+                    while mask != 0 {
+                        let pos = at + i * n + S::joined_lane(mask);
+                        if pos >= $seen && accept(pos) {
+                            return Some(pos);
+                        }
+                        mask &= mask - 1;
+                    }
+                    i += S::JOINED;
                 }
             }
-        }
-        at += 4 * S::LANES;
+        }};
     }
-    while starts - at >= S::LANES {
-        if let Some(pos) = first_accepted::<S>(at, test(at).mask(), accept) {
-            return Some(pos);
-        }
-        at += S::LANES;
+    // The marks of the vector at `$at`.
+    macro_rules! at {
+        ($at:expr) => {{
+            let at: usize = $at;
+            debug_assert!(at + n <= starts);
+            // SAFETY: as in `block`.
+            unsafe { marks::<S, SINGLE>(hay.add(o0 + at), hay.add(o1 + at), bytes) }
+        }};
     }
-    if at < starts {
-        // The last positions, in a vector that overlaps the one before it.
-        // Positions already seen are dropped from its mask.
-        let last = starts - S::LANES;
-        let mut mask = test(last).mask();
-        while mask != 0 && last + S::lane(mask) < at {
-            mask &= mask - 1;
-        }
-        return first_accepted::<S>(last, mask, accept);
+    // Returns if a match starts in the marks `$v` of the vector at `$at`, not
+    // before `$seen`.
+    macro_rules! accept {
+        ($v:expr, $at:expr, $seen:expr) => {{
+            let at: usize = $at;
+            let mask = $v.mask() & from_lane::<S>(usize::saturating_sub($seen, at));
+            if let Some(pos) = first_accepted::<S>(at, mask, accept) {
+                return Some(pos);
+            }
+        }};
     }
+    // The start one vector at a time, since many matches are there.
+    accept!(at!(0), 0, 0);
+    if starts <= 2 * n {
+        if starts > n {
+            accept!(at!(starts - n), starts - n, n);
+        }
+        return None;
+    }
+    // The last two vectors, which may overlap what is done.
+    let last = starts - n;
+    let before = last - n;
+    // The vector to test together with them, the positions done before that
+    // vector, and those done before the last two.
+    let (extra, seen);
+    if starts < 4 * n {
+        extra = (n, n);
+        seen = 2 * n;
+    } else {
+        accept!(at!(n), n, n);
+        accept!(at!(2 * n), 2 * n, 2 * n);
+        accept!(at!(3 * n), 3 * n, 3 * n);
+        let mut done = 4 * n;
+        let mut at = done;
+        if starts >= 16 * n {
+            // Step back to where the first load of each vector is aligned:
+            // loads across cache lines cost twice as much.
+            at -= hay.addr().wrapping_add(o0) % n;
+        }
+        while starts - at >= 4 * n {
+            block!(at, done);
+            at += 4 * n;
+            done = at;
+        }
+        if done == starts {
+            return None;
+        }
+        if starts - done > 2 * n {
+            block!(starts - 4 * n, done);
+            return None;
+        }
+        extra = (before, done);
+        seen = done.max(before + n);
+    }
+    // Haystacks are often short lines of varying length, so this does not
+    // branch on how much is left.
+    let v = [at!(extra.0), at!(before), at!(last)];
+    if v[0].or(v[1]).or(v[2]).mask() != 0 {
+        accept!(v[0], extra.0, extra.1);
+        accept!(v[1], before, seen);
+        accept!(v[2], last, seen);
+    }
+    None
+}
+
+/// [`search`] with the widest vectors, or `None` if the haystack is too short
+/// for them or the processor has none beyond those of every processor of its
+/// kind. Small enough to inline: it only decides which function to call.
+#[inline(always)]
+pub(crate) fn search_wide<const SINGLE: bool>(
+    level: impl FnOnce(usize) -> Level,
+    hay: &[u8],
+    len: usize,
+    probe: Probe,
+    accept: &mut impl FnMut(usize) -> bool,
+) -> Option<Option<usize>> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let [o0, o1] = probe.offsets.map(usize::from);
+        // One more than the last position where a match fits.
+        let starts = hay.len().checked_sub(len)? + 1;
+        if starts < 32 || o0 >= len || o1 >= len {
+            return None;
+        }
+        match level(starts).0 {
+            Kind::Avx512 if starts >= x86::FAR => {
+                // SAFETY: `starts` is large enough, `level` proves that the
+                // processor has the instructions, and for an offset
+                // `o < len`, the `starts` bytes at `o` end at
+                // `o + hay.len() - len + 1 <= hay.len()`.
+                return Some(unsafe { x86::scan_avx512::<SINGLE>(hay.as_ptr(), starts, probe, accept) });
+            }
+            Kind::Avx512 | Kind::Avx2 => {
+                // SAFETY: as above, with 32 starts or more. `Avx512` proves
+                // AVX2 too.
+                return Some(unsafe { x86::scan_avx2::<SINGLE>(hay.as_ptr(), starts, probe, accept) });
+            }
+            Kind::Baseline => {}
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (level, hay, len, probe, accept);
     None
 }
 
@@ -319,33 +615,30 @@ unsafe fn scan<S: Simd, const SINGLE: bool>(
 /// Probe offsets must be less than `len`; if one is not, nothing is found.
 #[inline(always)]
 pub(crate) fn search<const SINGLE: bool>(
+    level: impl FnOnce(usize) -> Level,
     hay: &[u8],
     len: usize,
     probe: Probe,
     mut accept: impl FnMut(usize) -> bool,
 ) -> Option<usize> {
+    let accept = &mut accept;
+    if let Some(found) = search_wide::<SINGLE>(level, hay, len, probe, accept) {
+        return found;
+    }
     let [o0, o1] = probe.offsets.map(usize::from);
     if hay.len() < len || o0 >= len || o1 >= len {
         return None;
     }
     let starts = hay.len() - len + 1;
     let p = hay.as_ptr();
-    let accept = &mut accept;
 
     // SAFETY, for every `scan` below: `starts` is at least the vector's
     // `LANES` by the test before it. For an offset `o < len`, the `starts`
     // bytes at `o` end at `o + hay.len() - len + 1 <= hay.len()`.
     #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::__m128i;
-        if starts >= 32 && is_x86_feature_detected!("avx2") {
-            // SAFETY: as above, and the processor has AVX2.
-            return unsafe { x86::scan_avx2::<SINGLE>(p, starts, probe, accept) };
-        }
-        if starts >= 16 {
-            // SAFETY: as above.
-            return unsafe { scan::<__m128i, SINGLE>(p, starts, probe, accept) };
-        }
+    if starts >= 16 {
+        // SAFETY: as above.
+        return unsafe { scan::<std::arch::x86_64::__m128i, SINGLE>(p, starts, probe, accept) };
     }
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if starts >= 16 {
@@ -424,6 +717,28 @@ mod tests {
         out
     }
 
+    /// [`seen`] for the vectors that not every processor has. The caller has
+    /// checked for them and that there are enough `starts`.
+    #[cfg(target_arch = "x86_64")]
+    fn seen_x86<const SINGLE: bool>(avx512: bool, hay: &[u8], starts: usize, probe: Probe) -> Vec<usize> {
+        let mut out = Vec::new();
+        assert!(probe.offsets.iter().all(|&o| usize::from(o) + starts <= hay.len()));
+        let mut all = |p| {
+            out.push(p);
+            false
+        };
+        // SAFETY: just checked, here and by the caller.
+        let end = unsafe {
+            if avx512 {
+                x86::scan_avx512::<SINGLE>(hay.as_ptr(), starts, probe, &mut all)
+            } else {
+                x86::scan_avx2::<SINGLE>(hay.as_ptr(), starts, probe, &mut all)
+            }
+        };
+        assert_eq!(end, None);
+        out
+    }
+
     /// Each kind of vector offers every matching position exactly once and in
     /// order, whichever of them this processor would normally choose.
     #[test]
@@ -436,10 +751,21 @@ mod tests {
             let first: Vec<usize> = (0..starts).filter(|&i| hay[i + o0] == probe.bytes[0]).collect();
             let both: Vec<usize> = first.iter().copied().filter(|&i| hay[i + o1] == probe.bytes[1]).collect();
             assert_eq!(seen::<S, true>(hay, starts, probe), first, "{} lanes", S::LANES);
+            #[cfg(target_arch = "x86_64")]
+            for (wide, min) in [(false, 32), (true, x86::FAR)] {
+                let level = Level::detect().0;
+                let has = if wide { matches!(level, Kind::Avx512) } else { !matches!(level, Kind::Baseline) };
+                if has && starts >= min {
+                    assert_eq!(seen_x86::<true>(wide, hay, starts, probe), first, "AVX-512: {wide}");
+                    assert_eq!(seen_x86::<false>(wide, hay, starts, probe), both, "AVX-512: {wide}");
+                }
+            }
             assert_eq!(seen::<S, false>(hay, starts, probe), both, "{} lanes", S::LANES);
         }
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        for len in 4..if cfg!(miri) { 90 } else { 400 } {
+        // The longer ones reach the aligned loop of the widest vectors.
+        let long = (500..1800).step_by(if cfg!(miri) { 409 } else { 3 });
+        for len in (4..if cfg!(miri) { 90 } else { 400 }).chain(long) {
             // Values one apart, and a value with the top bit set.
             let hay: Vec<u8> = (0..len)
                 .map(|_| {
@@ -465,7 +791,7 @@ mod tests {
     #[test]
     fn a_probe_past_the_end_of_the_match_finds_nothing() {
         let probe = Probe { offsets: [0, 9], bytes: *b"aa" };
-        assert_eq!(search::<false>(&[b'a'; 100], 5, probe, |_| true), None);
+        assert_eq!(search::<false>(Level::detect_for, &[b'a'; 100], 5, probe, |_| true), None);
     }
 
     #[test]
