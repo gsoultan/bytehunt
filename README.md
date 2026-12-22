@@ -88,5 +88,9 @@ cargo +nightly fuzz run search
 memchr crate, to compare with, and libFuzzer). They are not part of the
 library.
 
+To release, set the version in `Cargo.toml`, merge, and push a tag with the
+same version, such as `v0.1.0`. GitHub Actions tests that commit and publishes
+it to crates.io, using the `CRATES_IO_TOKEN` repository secret.
+
 Requires Rust 1.85. Licensed under either of [Apache 2.0](LICENSE-APACHE) or
 [MIT](LICENSE-MIT), at your option.
