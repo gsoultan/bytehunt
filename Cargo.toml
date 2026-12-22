@@ -1,0 +1,47 @@
+[workspace]
+exclude = ["bench", "fuzz"]
+
+[package]
+name = "bytehunt"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/gsoultan/bytehunt"
+description = "Fast, allocation-free byte and substring search with SSE2, AVX2 and NEON, and no dependencies"
+readme = "README.md"
+exclude = ["bench", "fuzz", ".github"]
+keywords = ["search", "simd", "substring", "bytes", "memchr"]
+categories = ["algorithms", "text-processing"]
+
+# No dependencies, by design: not even for tests. `bench/` compares with the
+# memchr crate and `fuzz/` needs libFuzzer; both are separate crates that are
+# never built or published with this one.
+[dependencies]
+
+# Library code must not be able to panic: these lints fail the build.
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+exit = "deny"
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+
+[lints.rust]
+# Allowed only in `src/simd.rs`.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[[example]]
+name = "no_panic"
+crate-type = ["lib"]
