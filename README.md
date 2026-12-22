@@ -39,8 +39,8 @@ All `unsafe` code is in `src/simd.rs`; the compiler rejects it elsewhere.
 
 A search looks for two of the needle's bytes at once, at their distance from
 each other, in 64 positions at a time with AVX-512, 32 with AVX2, 16 with SSE2
-or NEON, and 8 or 4 with plain integers in short haystacks and on other processors. Only
-where both occur does it compare the whole needle. `Finder` picks the two
+or NEON, and 8 or 4 with plain integers in short haystacks and on other
+processors. Only where both occur does it compare the whole needle. `Finder` picks the two
 bytes that are rarest in ordinary text; `find_array` takes the first and last.
 
 Comparing a long needle again and again at false alarms could take quadratic
@@ -73,8 +73,10 @@ Nanoseconds, lower is better, on a shared Intel Xeon at 2.1 GHz with AVX-512.
 
 So it is faster than memchr in nearly all of these. The exception is a search
 that is stopped by a match or a false alarm every few dozen bytes, such as
-every `200` above, where it can be 5% to 10% slower. A plain loop is still
-faster for a haystack of one or two bytes. The machine is shared, so expect
+every `200` above, where it can be up to 20% slower. On Apple silicon and ARM
+servers, substring searches compare much the same way, and looking for one byte
+in 24 to 512 bytes takes up to 1.6 ns longer than with memchr. A plain loop is
+still faster for a haystack of one or two bytes. The machine is shared, so expect
 these to vary by 10% or more from run to run. To measure on yours:
 
 ```sh

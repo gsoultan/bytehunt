@@ -21,9 +21,9 @@
 //!   needle, and in cloning a finder made by it.
 //! * **No panic**, whatever the input.
 //! * **Linear time** at worst, so hostile input cannot make a search slow.
-//! * The same answers on every processor. x86-64 uses AVX-512
-//!   or AVX2 if the processor has it and SSE2 if not, AArch64 uses NEON, and others use 64-bit
-//!   integers.
+//! * The same answers on every processor. x86-64 uses AVX-512 or AVX2
+//!   if the processor has it and SSE2 if not, AArch64 uses NEON, and others
+//!   use 64-bit integers.
 
 mod finder;
 mod simd;

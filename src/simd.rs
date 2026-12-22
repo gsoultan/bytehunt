@@ -1,9 +1,10 @@
 //! The vector code, and all of the crate's `unsafe`.
 //!
-//! One loop, [`scan`], is written once over the [`Simd`] trait and compiled
-//! for each kind of vector: AVX-512, AVX2, SSE2 and NEON, and plain integers
-//! used as vectors of 8 and 4 bytes. The integers serve other processors and,
-//! on all of them, haystacks too short for a vector.
+//! Two loops are written once over the [`Simd`] trait and compiled for each
+//! kind of vector: `scan_wide` for AVX-512 and AVX2, and [`scan`] for SSE2
+//! and NEON, and for plain integers used as vectors of 8 and 4 bytes. The
+//! integers serve other processors and, on all of them, haystacks too short
+//! for a vector.
 //!
 //! [`search`] is the only way in. It is safe to call: it works out how many
 //! starting positions the haystack has room for, and every load is of bytes
@@ -81,6 +82,11 @@ trait Simd: Copy {
     const LANE_BITS: usize = 1;
     /// One bit per lane marked by [`Simd::eq`], the first lane lowest.
     fn mask(self) -> u64;
+    /// Whether any lane is marked.
+    #[inline(always)]
+    fn any(self) -> bool {
+        self.mask() != 0
+    }
     /// The lane of the lowest bit of a mask that is not zero.
     fn lane(mask: u64) -> usize;
     /// How many vectors [`Simd::joined`] takes at once: 1, 2 or 4.
@@ -296,11 +302,11 @@ mod x86 {
     /// How many starting positions [`scan_avx512`] tests with AVX2.
     const NEAR: usize = 256;
 
-    /// [`super::scan`] with AVX-512, after a start with AVX2, which finds a
+    /// [`super::scan_wide`] with AVX-512, after a start with AVX2, which finds a
     /// match that is near sooner: its masks take fewer cycles to make.
     ///
     /// # Safety
-    /// As for `scan`, `starts` must be at least [`FAR`], and the processor
+    /// As for `scan_wide`, `starts` must be at least [`FAR`], and the processor
     /// must have AVX2 and AVX-512 F and BW.
     #[target_feature(enable = "avx2,avx512f,avx512bw")]
     pub(super) unsafe fn scan_avx512<const SINGLE: bool>(
@@ -312,18 +318,18 @@ mod x86 {
         // SAFETY: the caller's contract, which leaves room for `NEAR` starts
         // and for `starts - NEAR` from there.
         unsafe {
-            if let Some(pos) = super::scan::<Avx2, SINGLE>(hay, NEAR, probe, accept) {
+            if let Some(pos) = super::scan_wide::<Avx2, SINGLE>(hay, NEAR, probe, accept) {
                 return Some(pos);
             }
             let far = &mut |pos| accept(pos + NEAR);
-            super::scan::<Avx512, SINGLE>(hay.add(NEAR), starts - NEAR, probe, far).map(|pos| pos + NEAR)
+            super::scan_wide::<Avx512, SINGLE>(hay.add(NEAR), starts - NEAR, probe, far).map(|pos| pos + NEAR)
         }
     }
 
-    /// [`super::scan`] with AVX2.
+    /// [`super::scan_wide`] with AVX2.
     ///
     /// # Safety
-    /// As for `scan`, and the processor must have AVX2.
+    /// As for `scan_wide`, and the processor must have AVX2.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn scan_avx2<const SINGLE: bool>(
         hay: *const u8,
@@ -332,7 +338,7 @@ mod x86 {
         accept: &mut impl FnMut(usize) -> bool,
     ) -> Option<usize> {
         // SAFETY: the caller's contract.
-        unsafe { super::scan::<Avx2, SINGLE>(hay, starts, probe, accept) }
+        unsafe { super::scan_wide::<Avx2, SINGLE>(hay, starts, probe, accept) }
     }
 }
 
@@ -379,6 +385,11 @@ mod arm {
                 vget_lane_u64::<0>(vreinterpret_u64_u8(n))
             };
             nibbles & 0x8888_8888_8888_8888
+        }
+        #[inline(always)]
+        fn any(self) -> bool {
+            // SAFETY: NEON is part of AArch64.
+            unsafe { vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpmaxq_u8(self, self))) != 0 }
         }
         #[inline(always)]
         fn lane(mask: u64) -> usize {
@@ -452,6 +463,93 @@ unsafe fn marks<S: Simd, const SINGLE: bool>(first: *const u8, second: *const u8
 unsafe fn scan<S: Simd, const SINGLE: bool>(
     hay: *const u8,
     starts: usize,
+    probe: &Probe,
+    accept: &mut impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    debug_assert!(starts >= S::LANES);
+    let n = S::LANES;
+    let bytes = [S::splat(probe.bytes[0]), S::splat(probe.bytes[1])];
+    let [o0, o1] = [usize::from(probe.offsets[0]), usize::from(probe.offsets[1])];
+    // The marks of the vector at `$at`.
+    macro_rules! at {
+        ($at:expr) => {{
+            let at: usize = $at;
+            debug_assert!(at + n <= starts);
+            // SAFETY: `at + LANES <= starts`, so both loads lie within the
+            // `starts` bytes that the caller promises at each offset.
+            unsafe { marks::<S, SINGLE>(hay.add(o0 + at), hay.add(o1 + at), bytes) }
+        }};
+    }
+    let mut at = 0;
+    if SINGLE {
+        // One byte is often a delimiter that is near: look there first.
+        if let Some(pos) = first_accepted::<S>(0, at!(0).mask(), accept) {
+            return Some(pos);
+        }
+        at = n;
+    }
+    while starts - at >= 4 * n {
+        let v = [at!(at), at!(at + n), at!(at + 2 * n), at!(at + 3 * n)];
+        if v[0].or(v[1]).or(v[2].or(v[3])).any() {
+            let mut i = 0;
+            while i < 4 {
+                let mut mask = S::joined(&v, i);
+                while mask != 0 {
+                    let pos = at + i * n + S::joined_lane(mask);
+                    if accept(pos) {
+                        return Some(pos);
+                    }
+                    mask &= mask - 1;
+                }
+                i += S::JOINED;
+            }
+        }
+        at += 4 * n;
+    }
+    while starts - at >= n {
+        if let Some(pos) = first_accepted::<S>(at, at!(at).mask(), accept) {
+            return Some(pos);
+        }
+        at += n;
+    }
+    if at < starts {
+        // The last positions, in a vector that overlaps the one before it.
+        let last = starts - n;
+        let mask = at!(last).mask() & from_lane::<S>(at - last);
+        return first_accepted::<S>(last, mask, accept);
+    }
+    None
+}
+
+/// The first position of `needle` in `hay`, with NEON, or `None` also if the
+/// haystack has room for fewer than 16 positions. A function of its own so
+/// that callers stay small. Takes the probe by reference because loading a
+/// byte into every lane from memory is faster than from a register.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(never)]
+pub(crate) fn find_neon(hay: &[u8], needle: &[u8], probe: &Probe) -> Option<usize> {
+    let len = needle.len();
+    let starts = hay.len().checked_sub(len)? + 1;
+    if starts < 16 || probe.offsets.iter().any(|&o| usize::from(o) >= len) {
+        return None;
+    }
+    let accept = &mut |at| matches_at(hay, at, needle);
+    // SAFETY: `starts >= 16`, and for an offset `o < len`, the `starts` bytes
+    // at `o` end at `o + hay.len() - len + 1 <= hay.len()`.
+    unsafe { scan::<std::arch::aarch64::uint8x16_t, false>(hay.as_ptr(), starts, probe, accept) }
+}
+
+/// [`scan`] for long vectors, of which a few cover a short haystack. Tests
+/// the start one vector at a time, and the end without branching on how long
+/// it is. With 16-byte vectors that is slower than the plain loop.
+///
+/// # Safety
+/// As for [`scan`].
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn scan_wide<S: Simd, const SINGLE: bool>(
+    hay: *const u8,
+    starts: usize,
     probe: Probe,
     accept: &mut impl FnMut(usize) -> bool,
 ) -> Option<usize> {
@@ -478,7 +576,7 @@ unsafe fn scan<S: Simd, const SINGLE: bool>(
                     marks::<S, SINGLE>(first.add(3 * n), second.add(3 * n), bytes),
                 ]
             };
-            if v[0].or(v[1]).or(v[2].or(v[3])).mask() != 0 {
+            if v[0].or(v[1]).or(v[2].or(v[3])).any() {
                 let mut i = 0;
                 while i < 4 {
                     let mut mask = S::joined(&v, i);
@@ -560,7 +658,7 @@ unsafe fn scan<S: Simd, const SINGLE: bool>(
     // Haystacks are often short lines of varying length, so this does not
     // branch on how much is left.
     let v = [at!(extra.0), at!(before), at!(last)];
-    if v[0].or(v[1]).or(v[2]).mask() != 0 {
+    if v[0].or(v[1]).or(v[2]).any() {
         accept!(v[0], extra.0, extra.1);
         accept!(v[1], before, seen);
         accept!(v[2], last, seen);
@@ -638,20 +736,20 @@ pub(crate) fn search<const SINGLE: bool>(
     #[cfg(target_arch = "x86_64")]
     if starts >= 16 {
         // SAFETY: as above.
-        return unsafe { scan::<std::arch::x86_64::__m128i, SINGLE>(p, starts, probe, accept) };
+        return unsafe { scan::<std::arch::x86_64::__m128i, SINGLE>(p, starts, &probe, accept) };
     }
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if starts >= 16 {
         // SAFETY: as above.
-        return unsafe { scan::<std::arch::aarch64::uint8x16_t, SINGLE>(p, starts, probe, accept) };
+        return unsafe { scan::<std::arch::aarch64::uint8x16_t, SINGLE>(p, starts, &probe, accept) };
     }
     if starts >= 8 {
         // SAFETY: as above.
-        return unsafe { scan::<u64, SINGLE>(p, starts, probe, accept) };
+        return unsafe { scan::<u64, SINGLE>(p, starts, &probe, accept) };
     }
     if starts >= 4 {
         // SAFETY: as above.
-        return unsafe { scan::<u32, SINGLE>(p, starts, probe, accept) };
+        return unsafe { scan::<u32, SINGLE>(p, starts, &probe, accept) };
     }
     (0..starts).find(|&at| {
         let has = |o: usize, b: u8| hay.get(at + o) == Some(&b);
@@ -707,7 +805,7 @@ mod tests {
         if starts >= S::LANES {
             // SAFETY: both conditions of `scan` were just checked.
             let end = unsafe {
-                scan::<S, SINGLE>(hay.as_ptr(), starts, probe, &mut |p| {
+                scan::<S, SINGLE>(hay.as_ptr(), starts, &probe, &mut |p| {
                     out.push(p);
                     false
                 })

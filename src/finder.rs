@@ -69,6 +69,10 @@ impl<'n> Finder<'n> {
     /// so neither can be chosen to make a search slow.
     #[inline]
     pub fn find(&self, hay: &[u8]) -> Option<usize> {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if (2..=SHORT).contains(&self.needle.len()) && hay.len() >= self.needle.len() + 15 {
+            return simd::find_neon(hay, &self.needle, &self.probe);
+        }
         find_probed(self.level, hay, &self.needle, self.probe)
     }
 }
