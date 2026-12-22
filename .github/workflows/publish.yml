@@ -1,0 +1,43 @@
+name: Publish
+
+# Publishes bytehunt to crates.io when a release tag (v1.2.3) is pushed.
+#
+# Needs a crates.io API token (scopes: publish-new, publish-update) stored as
+# the CRATES_IO_TOKEN repository secret. Run by hand, it does everything but
+# the upload, and needs no token.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Check the tag matches the crate version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Cargo.toml is version $version but the release tag is $GITHUB_REF_NAME"
+            exit 1
+          fi
+      - run: cargo test --locked
+      - run: cargo test --release --locked
+      - run: ./no-panic.sh --locked
+      - run: cargo publish --locked --dry-run
+      - name: Publish
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
