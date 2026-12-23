@@ -3,12 +3,13 @@ exclude = ["bench", "fuzz"]
 
 [package]
 name = "bytehunt"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
-rust-version = "1.85"
+# 1.89 is the first release with stable AVX-512 intrinsics.
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/gsoultan/bytehunt"
-description = "Fast, allocation-free byte and substring search with SSE2, AVX2 and NEON, and no dependencies"
+description = "Fast, allocation-free byte and substring search with SSE2, AVX2, AVX-512 and NEON, and no dependencies"
 readme = "README.md"
 exclude = ["bench", "fuzz", ".github"]
 keywords = ["search", "simd", "substring", "bytes", "memchr"]

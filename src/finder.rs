@@ -1,6 +1,6 @@
 //! Searching for a needle known only at run time.
 
-use crate::simd::{self, Probe};
+use crate::simd::{self, Level, Probe};
 use crate::two_way;
 use std::borrow::Cow;
 
@@ -40,13 +40,14 @@ const SHORT: usize = 32;
 pub struct Finder<'n> {
     needle: Cow<'n, [u8]>,
     probe: Probe,
+    level: Level,
 }
 
 impl<'n> Finder<'n> {
     /// Prepares `needle`, which is borrowed. See [`Finder::into_owned`].
     #[inline]
     pub fn new(needle: &'n [u8]) -> Self {
-        Self { needle: Cow::Borrowed(needle), probe: rarest(needle) }
+        Self { needle: Cow::Borrowed(needle), probe: rarest(needle), level: Level::detect() }
     }
 
     /// The bytes this looks for.
@@ -58,7 +59,7 @@ impl<'n> Finder<'n> {
     /// The same finder with its own copy of the needle. This is the only
     /// function of the crate that allocates (once, unless already owned).
     pub fn into_owned(self) -> Finder<'static> {
-        Finder { needle: Cow::Owned(self.needle.into_owned()), probe: self.probe }
+        Finder { needle: Cow::Owned(self.needle.into_owned()), probe: self.probe, level: self.level }
     }
 
     /// The position of the first occurrence of the needle in `hay`. An empty
@@ -68,19 +69,35 @@ impl<'n> Finder<'n> {
     /// so neither can be chosen to make a search slow.
     #[inline]
     pub fn find(&self, hay: &[u8]) -> Option<usize> {
-        find_probed(hay, &self.needle, self.probe)
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if (2..=SHORT).contains(&self.needle.len()) && hay.len() >= self.needle.len() + 15 {
+            return simd::find_neon(hay, &self.needle, &self.probe);
+        }
+        find_probed(self.level, hay, &self.needle, self.probe)
     }
 }
 
 #[inline]
-fn find_probed(hay: &[u8], needle: &[u8], probe: Probe) -> Option<usize> {
+fn find_probed(level: Level, hay: &[u8], needle: &[u8], probe: Probe) -> Option<usize> {
+    if (2..=SHORT).contains(&needle.len()) {
+        let accept = &mut |at| simd::matches_at(hay, at, needle);
+        if let Some(found) = simd::search_wide::<false>(|_| level, hay, needle.len(), probe, accept) {
+            return found;
+        }
+    }
+    find_other(level, hay, needle, probe)
+}
+
+/// What is left: not inlined, so that callers stay small enough to inline.
+#[inline(never)]
+fn find_other(level: Level, hay: &[u8], needle: &[u8], probe: Probe) -> Option<usize> {
     match needle {
         [] => Some(0),
         [byte] => crate::find_byte(hay, *byte),
         _ if needle.len() <= SHORT => {
-            simd::search::<false>(hay, needle.len(), probe, |at| simd::matches_at(hay, at, needle))
+            simd::search::<false>(|_| level, hay, needle.len(), probe, |at| simd::matches_at(hay, at, needle))
         }
-        _ => find_long(hay, needle, probe),
+        _ => find_long(level, hay, needle, probe),
     }
 }
 
@@ -88,17 +105,23 @@ fn find_probed(hay: &[u8], needle: &[u8], probe: Probe) -> Option<usize> {
 /// stay below about 8 bytes for each byte of haystack passed, carry on; past
 /// that, let the Two-Way search do the rest.
 #[inline(never)]
-fn find_long(hay: &[u8], needle: &[u8], probe: Probe) -> Option<usize> {
+fn find_long(level: Level, hay: &[u8], needle: &[u8], probe: Probe) -> Option<usize> {
     let mut compared = 0usize;
     let mut gave_up = false;
-    let at = simd::search::<false>(hay, needle.len(), probe, |at| {
-        if simd::matches_at(hay, at, needle) {
-            return true;
-        }
-        compared = compared.saturating_add(needle.len());
-        gave_up = compared / 8 > at.saturating_add(4 * needle.len());
-        gave_up
-    })?;
+    let at = simd::search::<false>(
+        |_| level,
+        hay,
+        needle.len(),
+        probe,
+        |at| {
+            if simd::matches_at(hay, at, needle) {
+                return true;
+            }
+            compared = compared.saturating_add(needle.len());
+            gave_up = compared / 8 > at.saturating_add(4 * needle.len());
+            gave_up
+        },
+    )?;
     if !gave_up {
         return Some(at);
     }
